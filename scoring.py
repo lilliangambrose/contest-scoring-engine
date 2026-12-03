@@ -1,155 +1,240 @@
-<?php
+from __future__ import annotations
 
-declare(strict_types=1);
+import argparse
+import csv
+import sys
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from typing import TextIO
 
-final class PermissionService
-{
-    private PDO $database;
-    private ?int $userId;
 
-    private const ROLES = ['admin', 'judge', 'viewer'];
+class ScoreError(ValueError):
+    pass
 
-    public function __construct(PDO $database, ?int $userId)
-    {
-        $this->database = $database;
-        $this->userId = $userId !== null && $userId > 0 ? $userId : null;
-    }
 
-    public function canViewContest(int $contestId): bool
-    {
-        return $this->contestContext($contestId) !== null;
-    }
+@dataclass(frozen=True)
+class Score:
+    entry_id: str
+    title: str
+    judge_id: str
+    value: Decimal
 
-    public function canManageContest(int $contestId): bool
-    {
-        $context = $this->contestContext($contestId);
 
-        return $context !== null && $context['role'] === 'admin';
-    }
+@dataclass(frozen=True)
+class Result:
+    rank: int
+    entry_id: str
+    title: str
+    judge_count: int
+    total: Decimal
+    average: Decimal
 
-    public function canViewResults(int $contestId): bool
-    {
-        $context = $this->contestContext($contestId);
 
-        if ($context === null) {
-            return false;
-        }
+def read_scores(source: TextIO) -> list[Score]:
+    required = ("entry_id", "title", "judge_id", "score")
+    reader = csv.reader(source, strict=True)
 
-        return $context['role'] === 'admin'
-            || (int) $context['results_published'] === 1;
-    }
+    try:
+        header = next(reader, None)
 
-    public function canViewEntry(int $entryId): bool
-    {
-        $context = $this->entryContext($entryId);
+        if header is None or tuple(header) != required:
+            raise ScoreError(
+                "CSV header must be: entry_id,title,judge_id,score"
+            )
 
-        if ($context === null) {
-            return false;
-        }
+        scores = []
 
-        if ($context['role'] === 'admin') {
-            return true;
-        }
+        for row in reader:
+            if not row or all(not cell.strip() for cell in row):
+                continue
 
-        if ($context['role'] === 'judge') {
-            return $context['assigned_judge_id'] !== null;
-        }
+            if len(row) != len(required):
+                raise ScoreError(
+                    f"CSV line {reader.line_num}: expected 4 fields"
+                )
 
-        return (int) $context['results_published'] === 1;
-    }
+            entry_id, title, judge_id, raw_score = (
+                cell.strip() for cell in row
+            )
 
-    public function canSubmitScore(int $entryId): bool
-    {
-        $context = $this->entryContext($entryId);
+            try:
+                value = Decimal(raw_score)
+            except InvalidOperation as error:
+                raise ScoreError(
+                    f"CSV line {reader.line_num}: score must be numeric"
+                ) from error
 
-        if ($context === null) {
-            return false;
-        }
+            scores.append(Score(entry_id, title, judge_id, value))
 
-        return $context['role'] === 'judge'
-            && $context['assigned_judge_id'] !== null
-            && (int) $context['scoring_open'] === 1
-            && (int) $context['results_published'] === 0;
-    }
+    except csv.Error as error:
+        raise ScoreError(
+            f"Invalid CSV near line {reader.line_num}: {error}"
+        ) from error
 
-    private function contestContext(int $contestId): ?array
-    {
-        if ($contestId < 1) {
-            return null;
-        }
+    return scores
 
-        return $this->fetchContext(
-            'SELECT members.role,
-                    contests.scoring_open,
-                    contests.results_published
-             FROM contest_members AS members
-             JOIN users ON users.id = members.user_id
-             JOIN contests ON contests.id = members.contest_id
-             WHERE users.id = :user_id
-               AND users.is_active = 1
-               AND contests.id = :contest_id',
-            ['contest_id' => $contestId]
-        );
-    }
 
-    private function entryContext(int $entryId): ?array
-    {
-        if ($entryId < 1) {
-            return null;
-        }
+def rank_entries(scores: list[Score]) -> list[Result]:
+    if not scores:
+        raise ScoreError("At least one score is required")
 
-        return $this->fetchContext(
-            'SELECT members.role,
-                    contests.scoring_open,
-                    contests.results_published,
-                    assignments.judge_id AS assigned_judge_id
-             FROM entries
-             JOIN contests ON contests.id = entries.contest_id
-             JOIN contest_members AS members
-               ON members.contest_id = contests.id
-             JOIN users ON users.id = members.user_id
-             LEFT JOIN judge_assignments AS assignments
-               ON assignments.entry_id = entries.id
-              AND assignments.judge_id = users.id
-             WHERE users.id = :user_id
-               AND users.is_active = 1
-               AND entries.id = :entry_id',
-            ['entry_id' => $entryId]
-        );
-    }
+    entries: dict[str, tuple[str, dict[str, Decimal]]] = {}
 
-    private function fetchContext(string $sql, array $parameters): ?array
-    {
-        if ($this->userId === null) {
-            return null;
-        }
+    for score in scores:
+        if not all((
+            score.entry_id.strip(),
+            score.title.strip(),
+            score.judge_id.strip(),
+        )):
+            raise ScoreError(
+                "Entry ID, title and judge ID must not be blank"
+            )
 
-        $statement = $this->database->prepare($sql);
+        if (
+            not score.value.is_finite()
+            or not Decimal("0") <= score.value <= Decimal("10")
+        ):
+            raise ScoreError(
+                f"Entry {score.entry_id}: score must be between 0 and 10"
+            )
 
-        if ($statement === false) {
-            throw new RuntimeException('Unable to check permissions.');
-        }
+        if score.value != score.value.quantize(Decimal("0.01")):
+            raise ScoreError(
+                f"Entry {score.entry_id}: use at most two decimal places"
+            )
 
-        $parameters['user_id'] = $this->userId;
+        title, by_judge = entries.setdefault(
+            score.entry_id, (score.title, {})
+        )
 
-        if (!$statement->execute($parameters)) {
-            throw new RuntimeException('Unable to check permissions.');
-        }
+        if score.title != title:
+            raise ScoreError(
+                f"Entry {score.entry_id}: inconsistent titles"
+            )
 
-        $context = $statement->fetch(PDO::FETCH_ASSOC);
+        if score.judge_id in by_judge:
+            raise ScoreError(
+                f"Entry {score.entry_id}: duplicate score "
+                f"from {score.judge_id}"
+            )
 
-        if ($context === false) {
-            if ($statement->errorCode() !== '00000') {
-                throw new RuntimeException('Unable to check permissions.');
-            }
+        by_judge[score.judge_id] = score.value
 
-            return null;
-        }
+    expected_panel = set(next(iter(entries.values()))[1])
 
-        if (!in_array($context['role'], self::ROLES, true)) {
-            return null;
-        }
+    for entry_id, (_, by_judge) in entries.items():
+        if set(by_judge) != expected_panel:
+            raise ScoreError(
+                f"Entry {entry_id}: every entry must have "
+                "the same judge panel"
+            )
 
-        return $context;
-    }
-}
+    ordered = sorted(
+        (
+            (
+                entry_id,
+                title,
+                len(by_judge),
+                sum(by_judge.values(), Decimal("0")),
+            )
+            for entry_id, (title, by_judge) in entries.items()
+        ),
+        key=lambda entry: (-entry[3], entry[0]),
+    )
+
+    results = []
+    previous_total = None
+    rank = 0
+
+    for position, entry in enumerate(ordered, start=1):
+        entry_id, title, count, total = entry
+
+        if total != previous_total:
+            rank = position
+
+        results.append(
+            Result(
+                rank=rank,
+                entry_id=entry_id,
+                title=title,
+                judge_count=count,
+                total=total,
+                average=total / count,
+            )
+        )
+
+        previous_total = total
+
+    return results
+
+
+def write_results(
+    results: list[Result],
+    destination: TextIO,
+) -> None:
+    writer = csv.writer(destination, lineterminator="\n")
+
+    writer.writerow((
+        "rank",
+        "entry_id",
+        "title",
+        "judge_count",
+        "total",
+        "average",
+    ))
+
+    for result in results:
+        average = result.average.quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
+
+        writer.writerow((
+            result.rank,
+            result.entry_id,
+            result.title,
+            result.judge_count,
+            f"{result.total:.2f}",
+            str(average),
+        ))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--output", type=Path)
+
+    args = parser.parse_args(argv)
+
+    try:
+        with args.input.open(
+            encoding="utf-8-sig",
+            newline="",
+        ) as source:
+            results = rank_entries(read_scores(source))
+
+        if args.output:
+            with args.output.open(
+                "x",
+                encoding="utf-8",
+                newline="",
+            ) as destination:
+                write_results(results, destination)
+
+            print(
+                f"Ranked {len(results)} entries. "
+                f"Results: {args.output}"
+            )
+        else:
+            write_results(results, sys.stdout)
+
+    except (OSError, UnicodeError, ScoreError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
